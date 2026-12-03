@@ -8,9 +8,9 @@
 # client ever sees it.
 #
 # Rule 1: peer-to-peer. research ↔ context cross-reference; brief
-# fans out to research+context in parallel; the consultant fans in;
-# QA can kick the draft back with a feedback rerun (yields-driven
-# enforcement).
+# fans out to research+context in parallel; the consultant fans in
+# (context delivers to it); QA routes the draft to the right human
+# editing tier and the engagement lead.
 #
 # ═══════════════════════════════════════════════════════════════════
 # WHY LEAFMESH (the value the ROI calculator quantifies)
@@ -26,19 +26,20 @@
 #
 # Control-plane primitives this template uses:
 #   1. PEER-TO-PEER — brief fans to research+context in parallel;
-#      research ↔ context call each other; the consultant fans in;
-#      QA can send the draft back with feedback (yields-driven retry).
+#      research ↔ context call each other (one bounded bounce); the
+#      consultant fans in; QA routes to the human editing tier.
 #   2. MULTI-ENTRY — 7 entry points (kickoff, client question, weekly
 #      sync, deliverable due, escalation, knowledge update, manual).
 #   3. NEVER AUTO-DELIVER — engagement_lead_human ALWAYS reviews
 #      before the client sees output. No bypass.
 #   4. CITATION-OR-NOTHING — any factual claim must have a citation
-#      (citation_agent enforces). Uncited claims trigger a rerun.
+#      (citation_agent checks). Citation gaps go to the engagement lead,
+#      and the assembler refuses to compile a draft with uncited claims.
 #   5. KNOWLEDGE-GROUNDED — past_projects, methodology, industry_reports,
 #      client_context. Domain SMEs update the docs; agents pick them
 #      up immediately.
 #   6. THINKING MODE on the consultant — Claude Sonnet with
-#      thinking_budget for the reasoning-heavy step.
+#      reasoning_budget for the reasoning-heavy step.
 #   7. SCHEDULED weekly-sync — status_sweep_orchestrator pulls the
 #      active-engagement sweep from YOUR PSA / project tracker (cron
 #      ships commented out until the connector is wired).
@@ -51,26 +52,12 @@
 #      the pre-gate stash writer on qa_agent).
 
 name: "services-delivery"
+description: "A delivery team that does the routine research, drafting and QA of client engagements while consultants own the judgement, for professional-services firms."
 version: "1.0.0"
 architecture: "managed_mesh"
 environment: "development"
 debug: true
 log_level: "INFO"
-
-# ═══════════════════════════════════════════════════════════════════
-# REDIS — engagement context, deliverable history, citation cache
-# ═══════════════════════════════════════════════════════════════════
-persistence:
-  backend: redis
-  redis:
-    host: "${REDIS_HOST:localhost}"
-    port: ${REDIS_PORT:6379}
-    db: 0
-    password: "${REDIS_PASSWORD:}"
-    auto_storage: true
-    decode_responses: true
-    default_ttl: 86400
-    session_ttl: 2592000             # 30 days — engagement state outlives sessions
 
 # ═══════════════════════════════════════════════════════════════════
 # AUTO-DISCOVER
@@ -85,7 +72,6 @@ auto_discover:
 # ═══════════════════════════════════════════════════════════════════
 manager:
   model: "gpt-4o-mini"
-  domain: "generic"
   can_intervene: true
 
   prompt: |
@@ -106,12 +92,13 @@ manager:
         system via timesheet_connector_agent; engagement_controller
         judges SOW drift on top of those numbers
 
-    Escalate when:
-      - QA finds uncited factual claims after 2 retries
-      - consultant confidence < 0.7 on a strategic engagement
-      - deliverable due within 24h and engagement_lead hasn't responded
-      - client escalation received (immediate to partner_human)
-      - same client gets the same "I don't know" answer 3+ times
+    The business gates are wires, not your job: low consultant confidence
+    goes to the SME, uncited claims to the engagement lead (citation_agent),
+    PII to the partner (qa_agent), a client escalation to the partner (the
+    coordinator). Escalate to the partner only when an agent fails in a way
+    a retry will not fix, or keeps failing. A review nobody answers is not
+    escalated: the request waits its time and stops, and nothing reaches
+    the client on silence.
 
     Watch for:
       - patterns where research has thin knowledge coverage
@@ -137,25 +124,33 @@ manager:
     targets:
       - type: "human_agent"
         agent: "partner_human"
-      - type: "webhook"
-        url: "${PAGER_WEBHOOK:https://events.pagerduty.com/v2/enqueue}"
-        method: "POST"
-        headers:
-          Content-Type: "application/json"
-        payload_template:
-          incident_id: "{{engagement_id}}"
-          severity: "{{severity}}"
-          message: "{{message}}"
-          session_id: "{{session_id}}"
-      - type: "channel"
-        provider: "slack"
-        channel_id: "${SLACK_DELIVERY_CHANNEL:}"
-        message_template: "[delivery] {{message}} — engagement {{engagement_id}} (session {{session_id}})"
+      # Webhook escalation (e.g. PagerDuty): create the vault connection
+      # 'escalation_webhook' (an "Add custom" record on the Infrastructure
+      # page, service type 'Outbound webhook'), then uncomment — here before the
+      # first start, in Studio's YAML editor after it (applies live, no restart).
+      # - type: "webhook"
+        # connection: escalation_webhook   # vault connection holds the URL + headers
+        # method: "POST"
+        # payload_template:
+          # incident_id: "{{engagement_id}}"
+          # severity: "{{severity}}"
+          # message: "{{message}}"
+          # session_id: "{{session_id}}"
+      # Slack escalation: posting needs a Slack adapter, which comes from a
+      # human seat's channels block. Connect Slack on Infrastructure →
+      # Messaging → Slack (vault record, e.g. 'slack_delivery'), give
+      # partner_human `channels: {slack: {connection: slack_delivery}}`, set
+      # SLACK_DELIVERY_CHANNEL in .env, then uncomment — here before the first
+      # start, in Studio's YAML editor after it. Shipped commented: with no
+      # adapter the target cannot deliver anything.
+      # - type: "channel"
+        # provider: "slack"
+        # channel_id: "${SLACK_DELIVERY_CHANNEL:}"
+        # message_template: "[delivery] {{message}} — engagement {{engagement_id}} (session {{session_id}})"
 
     auto_escalate:
       max_retries: 2
       max_errors_per_session: 3
-      timeout_threshold: 2
 
   health_check_interval: 60
   agent_timeout_threshold: 300       # analysis can run long
@@ -164,8 +159,9 @@ manager:
 # ═══════════════════════════════════════════════════════════════════
 # MESH
 # ═══════════════════════════════════════════════════════════════════
-mesh:
-  call_timeout: 120                   # consulting research is slower than ticket triage
+timeouts:
+  mesh_call_default_timeout_s: 120                   # consulting research is slower than ticket triage
+
 
 # ═══════════════════════════════════════════════════════════════════
 # DATA STRUCTURES
@@ -352,8 +348,8 @@ agents:
   #
   # It is also the seam that keeps humans first-class WITHOUT any
   # human→human wire: the IC tiers (associate / senior / SME) hand their
-  # edited draft back HERE (dual→chain), and the coordinator routes it on
-  # to the lead / partner (chain→dual). No dual↔dual anywhere.
+  # edited draft back HERE, and the coordinator routes it on to the lead /
+  # partner. Every seat and agent is `chain`; no seat calls another seat.
   # ────────────────────────────────────────────────────────────
   engagement_coordinator_agent:
     name: "engagement_coordinator_agent"
@@ -378,21 +374,50 @@ agents:
 
       Decide "action" from what reached you:
         - "open_case": a NEW brief arrived (no human verdict in the input).
-          Open the case and hand it to brief intake.
         - "route_to_lead": an IC (associate / senior / SME) finished their
           editing pass and handed the draft back (their reply is present as
-          human_message, e.g. "approved_for_lead"). Route it to the
-          engagement lead for the mandatory pre-client review.
+          human_message, e.g. "approved_for_lead").
         - "escalate": an IC or the lead asked to escalate (human_message is
-          "escalate", "escalate_to_lead", or "escalate_to_partner"). Route
-          to the partner.
-        - "status": someone asked where the engagement stands. Answer
-          "stage" / "waiting_on" from the case record — invent nothing.
+          "escalate", "escalate_to_lead", or "escalate_to_partner").
+        - "status": someone asked where the engagement stands.
 
       Set "engagement_id" from the input (echo verbatim if present; else "").
       "stage" is the current step; "waiting_on" is who owes the next move;
-      "summary" is one sentence a human can read. Silence never advances an
-      engagement — when in doubt, choose "status" and say what is missing.
+      "summary" is one sentence a human can read. Invent nothing. Silence
+      never advances an engagement — when in doubt, choose "status" and say
+      what is missing.
+
+      Before each job, load its playbook section: `open_case`,
+      `route_to_lead`, `escalate`, `status`.
+
+    playbook:
+      - intent: open_case
+        description: "How to open the case when a new brief arrives."
+        responsibility: |
+          1. A NEW brief with no human verdict in the input is a new
+             engagement — open the case.
+          2. Hand it to brief intake (action "open_case").
+        variables: [engagement_id]
+      - intent: route_to_lead
+        description: "How to relay an IC-edited draft to the engagement lead."
+        responsibility: |
+          1. Read the IC's reply in human_message (e.g. "approved_for_lead")
+             — their editing pass is finished and the draft is back with you.
+          2. Route it to the engagement lead for the mandatory pre-client
+             review (action "route_to_lead").
+        variables: [engagement_id, waiting_on]
+      - intent: escalate
+        description: "How to escalate an engagement to the partner."
+        responsibility: |
+          1. An IC or the lead asked to escalate (human_message "escalate",
+             "escalate_to_lead" or "escalate_to_partner").
+          2. Route it to the partner (action "escalate").
+        variables: [engagement_id]
+      - intent: status
+        description: "How to answer where an engagement stands."
+        responsibility: |
+          1. Read the case record and answer "stage" / "waiting_on" from it.
+        variables: [engagement_id, stage, waiting_on]
 
     enforce_yields: true
     enforce_yields_retry: 2
@@ -404,9 +429,6 @@ agents:
       waiting_on: "string"
       summary: "string"
 
-    inputs:
-      brief_payload: "object"
-      engagement_id: "string"
 
     can_call:
       # New brief → normalize it. chain→chain.
@@ -414,11 +436,11 @@ agents:
         condition: "calling_agent_response.action == 'open_case'"
 
       # IC handed the edited draft back → the lead's mandatory review.
-      # chain→dual (no warning); the lead is the ONLY gate before the finisher.
+      # The lead is the ONLY gate before the finisher.
       - agent: "engagement_lead_human"
         condition: "calling_agent_response.action == 'route_to_lead'"
 
-      # Escalation → partner. chain→dual.
+      # Escalation → partner.
       - agent: "partner_human"
         condition: "calling_agent_response.action == 'escalate'"
 
@@ -426,8 +448,6 @@ agents:
       - agent: "delivery_audit_logger_agent"
         condition: "calling_agent_response.action == 'status'"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # brief_intake_agent — normalizes inbound briefs
@@ -449,21 +469,13 @@ agents:
       {"engagement_id": "", "client_id": "", "practice_area": "", "deliverable_type": "", "scope_summary": "", "deadline_utc": "", "strategic_account": false, "requires_research": false, "raw_payload": {}, "requires_human_clarification": false, "missing_fields": []}
       You normalise an inbound brief into a canonical EngagementBrief.
 
-      NOTE: a @pre_compose processor has already pulled any PRIOR brief
-      for this engagement (prior_brief, prior_client_id,
-      prior_practice_area, prior_scope_summary) into prepared_data —
-      carry those forward rather than re-deriving and losing them.
-      The brief might arrive as an email thread, a Slack message, a
-      DocSend link summary, a written SOW, or a verbal-meeting note
-      (transcribed). Pull:
-        - client_id (from prior CRM context or explicit mention)
-        - practice_area (strategy / tech / ops / research / market /…)
-        - deliverable_type (memo / deck / model / report / recommendation)
-        - scope summary (1-2 sentences — what they're actually asking for)
-        - deadline (UTC ISO; if vague, leave empty and flag for PM)
-        - strategic_account (true if client is in the top-tier account list)
-        - requires_research (false ONLY if the brief is so client-specific
-          that no external research is needed; default to true otherwise)
+      Decision fields (they set your routing every turn):
+        - strategic_account: true if client is in the top-tier account list
+        - requires_research: false ONLY if the brief is so client-specific
+          that no external research is needed; default to true otherwise
+
+      Before each job, load its playbook section: `normalise_brief`,
+      `carry_forward_prior`.
 
       Hard rules (formerly enforced in code — now YOUR contract):
         - "engagement_id": echo the engagement_id from the input
@@ -495,6 +507,29 @@ agents:
         - missing_fields: list
 
 
+    playbook:
+      - intent: normalise_brief
+        description: "How to pull the canonical brief fields out of any inbound format."
+        responsibility: |
+          1. The brief might arrive as an email thread, a Slack message, a
+             DocSend link summary, a written SOW, or a verbal-meeting note
+             (transcribed).
+          2. Pull:
+             - client_id (from prior CRM context or explicit mention)
+             - practice_area (strategy / tech / ops / research / market /…)
+             - deliverable_type (memo / deck / model / report / recommendation)
+             - scope summary (1-2 sentences — what they're actually asking for)
+             - deadline (UTC ISO; if vague, leave empty and flag for PM)
+        variables: [engagement_id, client_id, practice_area, deliverable_type, scope_summary, deadline_utc]
+      - intent: carry_forward_prior
+        description: "How to reuse a prior brief already on file for this engagement."
+        responsibility: |
+          1. A @pre_compose processor has already pulled any PRIOR brief for
+             this engagement (prior_brief, prior_client_id,
+             prior_practice_area, prior_scope_summary) into prepared_data.
+          2. Carry those forward rather than re-deriving and losing them.
+        variables: [engagement_id, client_id]
+
     enforce_yields: true
     enforce_yields_retry: 3
 
@@ -509,11 +544,8 @@ agents:
       requires_research: "boolean"
       raw_payload: "object"
       requires_human_clarification: "boolean"   # completeness_floor @chain — true when scope/stakes/deadline missing
-      missing_fields: "list"                     # completeness_floor @chain — which required fields were empty
+      missing_fields: {type: array, items: string}                     # completeness_floor @chain — which required fields were empty
 
-    inputs:
-      brief_payload: "object"
-      engagement_id: "string"           # @pre_compose pulls any prior brief from it
 
     context_parts:
       guardrails: |
@@ -540,8 +572,6 @@ agents:
       - agent: "research_agent"
         condition: "calling_agent_response.requires_research == true and calling_agent_response.requires_human_clarification == false"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # research_agent — knowledge-grounded research
@@ -553,10 +583,9 @@ agents:
     model: "gpt-4o-mini"
     temperature: 0.1
     max_tokens: 1500
-    # AI specialist → chain (NOT dual). `dual` belongs only on the human/webhook
-    # boundary agents; a dual→dual can_call auto-bounces replies independent of
-    # conditions (nuances-and-gotchas #17). research↔context is still peer-to-peer
-    # below — chain can_call is conditional and bounded, with no ping-pong.
+    # AI specialist → chain, like every agent and seat in this pod.
+    # research↔context is still peer-to-peer below — chain can_call is
+    # conditional and bounded, with no ping-pong.
     communication_type: "chain"
     max_tool_calls_per_message: 12      # a research pass pulls many sources; default 5 truncates silently
 
@@ -619,13 +648,10 @@ agents:
       groupName: "industry_reports"
 
     yields:
-      findings: "list"                  # list of {topic, summary, source_id, confidence}
-      knowledge_gaps: "list"            # topics with no good source — flag for ingestion
+      findings: {type: array, items: object}                  # list of {topic, summary, source_id, confidence}
+      knowledge_gaps: {type: array, items: string}            # topics with no good source — flag for ingestion
       confidence: "number"
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"           # @pre_compose pulls the corpus for the brief's practice area
 
     context_parts:
       guardrails: |
@@ -672,15 +698,15 @@ agents:
     tools: [search_prior_art, list_resolvable_sources]
     tool_categories: [research]
 
-    # ── To wire your real KB / RAG, uncomment and set the URL (each named
-    #    action under `use:` becomes its own namespaced tool, e.g.
-    #    kb_semantic_search). NOTE: the SDK REJECTS an http mcp block with an
-    #    EMPTY url at load, so this ships COMMENTED — fill the URL, then
-    #    uncomment. Do NOT also list these under `tools:` (they merge in). ──
+    # ── To wire your real KB / RAG: create the vault connection 'kb_mcp' on
+    #    Infrastructure → Integrations → MCP (the MCP server's URL + token live
+    #    there, never here), then uncomment — here before the first start, in
+    #    Studio's YAML editor after it (applies live). Each named action under `use:`
+    #    becomes its own namespaced tool, e.g. kb_semantic_search. Do NOT also
+    #    list these under `tools:` (they merge in). ──
     # mcp:
-    #   - transport: http
-    #     url: "${KB_MCP_URL}"
-    #     token: "${KB_MCP_TOKEN:}"
+    #   - connection: kb_mcp   # vault connection holds the URL + token
+    #     transport: http
     #     use: [semantic_search, read_document]
     #     name: kb
     #     timeout: 30
@@ -688,14 +714,18 @@ agents:
     can_call:
       # Peer-to-peer with context — research can ask context for
       # client-specific history when it finds an interesting pattern.
-      # chain→chain (not dual↔dual): conditional, no auto-bounce.
+      # chain→chain: conditional, no auto-bounce.
       - agent: "context_agent"
         condition: "calling_agent_response.confidence >= 0.5"
 
-      # Fan-in to analysis happens via wait_for on analysis side
+      # Fan-in: research is the consultant's OPTIONAL contributor
+      # (wait_for: "context_agent AND research_agent?") — it delivers its
+      # findings there; the join still needs context. If research lands after
+      # the consultant already ran, the consultant runs again on everything
+      # gathered (an update) — see README "Fan-in, said plainly".
+      - agent: "consultant_agent"
+        condition: "always"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # context_agent — client-specific history + relationships
@@ -707,9 +737,9 @@ agents:
     model: "gpt-4o-mini"
     temperature: 0.1
     max_tokens: 1500
-    # AI specialist → chain (NOT dual). See research_agent's note: dual↔dual
-    # auto-bounces (gotcha #17). The peer-to-peer context↔research edge below is
-    # chain, conditional, and bounded by context_retry_exhausted (loop guard).
+    # AI specialist → chain, like every agent and seat. The peer-to-peer
+    # context↔research edge below is chain, conditional, and bounded by
+    # context_retry_exhausted (loop guard).
     communication_type: "chain"
 
     prompt: |
@@ -724,17 +754,9 @@ agents:
       open_threads, sensitivities) into prepared_data. Reason over THAT
       material — do not invent client history.
 
-      Pull client-specific context for this engagement: prior
-      engagements with this client, current stakeholder map, open
-      threads from recent communications, known sensitivities or
-      preferences.
-
-      Cite each piece of context (prior_engagement_id, CRM record,
-      meeting note ID).
-
-      If this is a follow-up question on an active engagement (entry
-      point client_question), focus on the SPECIFIC thread the
-      client is asking about — don't dump unrelated history.
+      Before each job, load its playbook section: `account_context` (a new
+      or active engagement), `client_question` (a follow-up question from
+      the client_question entry point).
 
       Hard rules (formerly enforced in code — now YOUR contract):
         - Clamp "confidence" to the range 0..1.
@@ -751,6 +773,26 @@ agents:
         - context_retry_exhausted: boolean
 
 
+    playbook:
+      - intent: account_context
+        description: "How to assemble the client's account context for an engagement."
+        responsibility: |
+          1. Pull client-specific context for this engagement: prior
+             engagements with this client, current stakeholder map, open
+             threads from recent communications, known sensitivities or
+             preferences.
+          2. Cite each piece of context (prior_engagement_id, CRM record,
+             meeting note ID).
+        variables: [client_history, stakeholders, open_threads, sensitivities]
+      - intent: client_question
+        description: "How to answer a follow-up client question on an active engagement."
+        responsibility: |
+          1. Focus on the SPECIFIC thread the client is asking about —
+             don't dump unrelated history.
+          2. Cite each piece of context (prior_engagement_id, CRM record,
+             meeting note ID).
+        variables: [open_threads]
+
     enforce_yields: true
     enforce_yields_retry: 2
 
@@ -760,16 +802,13 @@ agents:
       groupName: "client_context"
 
     yields:
-      client_history: "list"
-      stakeholders: "list"
-      open_threads: "list"
-      sensitivities: "list"
+      client_history: {type: array, items: string}
+      stakeholders: {type: array, items: object}
+      open_threads: {type: array, items: string}
+      sensitivities: {type: array, items: string}
       confidence: "number"
       context_retry_exhausted: "boolean"   # loop guard — true after one context↔research bounce
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"           # @pre_compose pulls the client account context from it
 
     can_call:
       # Peer-to-peer — context can ask research for prior-art when
@@ -780,8 +819,13 @@ agents:
       - agent: "research_agent"
         condition: "calling_agent_response.confidence < 0.6 and calling_agent_response.context_retry_exhausted == false"
 
-    auto_store_response: true
-    auto_store_yields: true
+      # Fan-in: context is the consultant's REQUIRED contributor
+      # (wait_for: "context_agent AND research_agent?"), so context must
+      # deliver to it — without this edge the join could never complete.
+      # Exactly the complement of the bounce above.
+      - agent: "consultant_agent"
+        condition: "calling_agent_response.confidence >= 0.6 or calling_agent_response.context_retry_exhausted == true"
+
 
   # ────────────────────────────────────────────────────────────
   # consultant_agent — analysis + first-pass deliverable (merged 2.3.x)
@@ -795,11 +839,11 @@ agents:
     description: "Reasons over research+context, then writes the first-pass deliverable with [cite:] tags"
     model: "claude-sonnet-4-6"
     temperature: 0.2
-    max_completion_tokens: 6000        # max of the two absorbed stages (draft needed 6000)
+    max_tokens: 6000        # max of the two absorbed stages (draft needed 6000)
     communication_type: "chain"
 
     thinking: true
-    thinking_budget: 8192
+    reasoning_budget: 8192
     reasoning: true
     enable_prompt_caching: true
 
@@ -933,23 +977,20 @@ agents:
 
     yields:
       hypothesis: "string"
-      supporting_evidence: "list"
-      counter_considerations: "list"
-      open_questions: "list"
+      supporting_evidence: {type: array, items: string}
+      counter_considerations: {type: array, items: string}
+      open_questions: {type: array, items: string}
       confidence: "number"
       requires_sme_review: "boolean"
       executive_takeaway: "string"
       deliverable_id: "string"
-      sections: "list"                  # [{title, body, deliverable_type}]
-      citations: "list"                 # [source_id, claim] pairs
+      sections: {type: array, items: object}                  # [{title, body, deliverable_type}]
+      citations: {type: array, items: {type: object, fields: {source_id: string, section: string}}}                 # [source_id, claim] pairs
       practice_area: "string"           # passthrough — qa's tier wires read it
       deliverable_type: "string"        # passthrough — qa's tier wires read it
       strategic_account: "boolean"      # passthrough — qa's tier wires read it
       engagement_id: "string"           # passthrough — qa's @pre_compose pulls the record from it
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"           # @pre_compose pulls the brief + corpus + account from it
 
     context_parts:
       guardrails: |
@@ -973,12 +1014,10 @@ agents:
       - agent: "qa_agent"
         condition: "calling_agent_response.confidence >= 0.6 and calling_agent_response.requires_sme_review == false"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # qa_agent — fact-check + consistency + tone
-  # Also the LAST agent before the human gates: its micro-module
+  # Also the LAST agent before the human steps: its micro-module
   # (the only Python on it) stashes the deliverable context per
   # session so a post-HITL kick-back (associate → research) can
   # recover the engagement. The stakes→tier matrix for the human
@@ -999,15 +1038,9 @@ agents:
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
 
       {"approved": false, "uncited_claims": [], "bad_citations": [], "contradictions": [], "tone_issues": [], "pii_concerns": [], "has_factual_claims": false, "deliverable_id": "", "sections": [], "practice_area": "", "deliverable_type": "", "strategic_account": false, "confidence": 0, "review_tier": ""}
-      QA pass on the draft. Check:
-        - Every factual claim has a [cite: source_id] tag
-        - Every cite points to a real source in the research findings
-          or client_context
-        - No internal contradictions (e.g., "revenue grew 15%" in
-          one section vs "revenue grew 22%" in another)
-        - Tone matches the deliverable_type + client sensitivities
-        - No PII exposed (client names, employee names where they
-          don't belong)
+      You run the QA pass on the draft. Before each check, load its
+      playbook section: `citation_check`, `consistency_check`,
+      `tone_and_pii_check`.
 
       Output:
         - uncited_claims: list of claim strings without [cite:]
@@ -1053,28 +1086,52 @@ agents:
         - review_tier: string
 
 
+    playbook:
+      - intent: citation_check
+        description: "How to check every factual claim is cited to a real source."
+        responsibility: |
+          1. Every factual claim has a [cite: source_id] tag — list the ones
+             that don't in uncited_claims.
+          2. Every cite points to a real source in the research findings
+             or client_context — list the ones that don't resolve in
+             bad_citations.
+        variables: [uncited_claims, bad_citations, has_factual_claims]
+      - intent: consistency_check
+        description: "How to find internal contradictions across sections."
+        responsibility: |
+          1. Compare figures and claims across sections — no internal
+             contradictions (e.g., "revenue grew 15%" in one section vs
+             "revenue grew 22%" in another).
+          2. List each one in contradictions.
+        variables: [contradictions]
+      - intent: tone_and_pii_check
+        description: "How to check tone fit and exposed PII."
+        responsibility: |
+          1. Tone matches the deliverable_type + client sensitivities —
+             list mismatches in tone_issues.
+          2. No PII exposed (client names, employee names where they
+             don't belong) — list each in pii_concerns.
+        variables: [tone_issues, pii_concerns]
+
     enforce_yields: true
     enforce_yields_retry: 2
 
     yields:
       approved: "boolean"
-      uncited_claims: "list"
-      bad_citations: "list"
-      contradictions: "list"
-      tone_issues: "list"
-      pii_concerns: "list"
+      uncited_claims: {type: array, items: string}
+      bad_citations: {type: array, items: string}
+      contradictions: {type: array, items: string}
+      tone_issues: {type: array, items: string}
+      pii_concerns: {type: array, items: string}
       has_factual_claims: "boolean"
       deliverable_id: "string"          # Identity passthrough — lead sees WHICH deliverable
-      sections: "list"                  # Identity passthrough — lead reviews the actual draft
+      sections: {type: array, items: object}                  # Identity passthrough — lead reviews the actual draft
       practice_area: "string"           # Passthrough — tier wires below read it
       deliverable_type: "string"        # Passthrough — tier wires below read it
       strategic_account: "boolean"      # Passthrough — tier wires below read it
       confidence: "number"              # Passthrough — consultant's calibrated confidence
       review_tier: "string"             # Derived by qa_floor (Python @chain): associate|senior|sme|partner
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"           # @pre_compose pulls the engagement record from it
 
     context_parts:
       guardrails: |
@@ -1126,8 +1183,6 @@ agents:
       - agent: "associate_human"
         condition: "calling_agent_response.pii_concerns == [] and calling_agent_response.deliverable_type != 'recommendation' and calling_agent_response.strategic_account == false and calling_agent_response.confidence >= 0.7 and calling_agent_response.practice_area != 'regulated' and calling_agent_response.practice_area != 'tax' and calling_agent_response.practice_area != 'healthcare' and calling_agent_response.practice_area != 'security' and calling_agent_response.practice_area != 'legal'"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # citation_agent — programmatic citation verifier
@@ -1145,9 +1200,6 @@ agents:
       coverage_pct: "number"           # 0..1 — share of claims with verified cites
       citation_gaps_found: "boolean"
 
-    inputs:
-      citations: "list"
-      sections: "list"
 
     narration: |
       coverage_pct < 0.8 means too many claims aren't grounded —
@@ -1164,8 +1216,6 @@ agents:
       - agent: "delivery_audit_logger_agent"
         condition: "calling_agent_response.citation_gaps_found == false"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # status_sweep_orchestrator_agent — weekly engagement sweep
@@ -1177,21 +1227,24 @@ agents:
   status_sweep_orchestrator_agent:
     name: "status_sweep_orchestrator_agent"
     agent_type: "llm"
-    description: "Weekly status sweep — parallel instances each claim one active engagement and report its position"
+    description: "Weekly status sweep — parallel copies each claim one active engagement and report its position"
     model: "gpt-4o-mini"
     temperature: 0.1
     communication_type: "chain"
     max_tool_calls_per_message: 8
 
-    # ── PARALLEL INSTANCES (2.4.118+) — backlog fan-out ──────────────────────
+    # ── PARALLEL COPIES (scaling.copies) — backlog fan-out ───────────────────
     # ONE weekly trigger fans out into N copies IN THE SAME SESSION. Each copy
     # CLAIMS one active engagement from the shared backlog via the ATOMIC claim
     # tool below, so the copies SPLIT the backlog instead of duplicating work
-    # (the merge would honestly show duplicates otherwise). instances_handoff:
+    # (the merge would honestly show duplicates otherwise). copies.handoff:
     # last COMBINES the copies deterministically — lists concatenate, numbers
     # sum (each copy sweeps 1 → the total is the count claimed) — and routes ONCE.
-    instances: 3
-    instances_handoff: last
+    scaling:                      # 2.4.484 (was instances / instances_handoff)
+      copies:
+        mode: fixed
+        count: 3
+        handoff: last
 
     # LIVE wake — Mondays 09:00 in the FIRM's timezone. Without `timezone` a
     # cron runs in UTC (09:00 UTC != 09:00 local). Runs day-0 against the seed
@@ -1214,30 +1267,48 @@ agents:
 
       You are ONE worker in a parallel weekly status sweep. FIRST call
       claim_next_active_engagement to atomically claim ONE engagement from the
-      shared backlog — the atomic claim guarantees no two workers take the same
-      engagement, so you never duplicate another worker's report.
+      shared backlog.
 
       If the claim returns available:false (the backlog is empty), return
       engagements_swept 0 with empty lists — never invent an engagement.
 
-      If you claimed one, report ONLY its position:
-        - engagements_swept: 1
-        - status_lines: a single {engagement_id, stage, one_line} object in a list
-        - blocked_engagements: [{engagement_id, blocker}] if it is blocked, else []
-        - overdue_engagements: [{engagement_id, days_overdue}] if past deadline, else []
+      A blocked engagement goes in blocked_engagements and a past-deadline one
+      in overdue_engagements; otherwise both are [].
 
       Never report on an engagement you did not claim.
+
+      Before each job, load its playbook section: `claim_engagement`,
+      `report_position`.
+
+    playbook:
+      - intent: claim_engagement
+        description: "How to claim exactly one engagement from the shared backlog."
+        responsibility: |
+          1. Call claim_next_active_engagement FIRST — the atomic claim
+             guarantees no two workers take the same engagement, so you
+             never duplicate another worker's report.
+          2. available:false means the backlog is empty — return
+             engagements_swept 0 with empty lists.
+        variables: [engagements_swept]
+      - intent: report_position
+        description: "How to report the claimed engagement's position."
+        responsibility: |
+          If you claimed one, report ONLY its position:
+            - engagements_swept: 1
+            - status_lines: a single {engagement_id, stage, one_line} object in a list
+            - blocked_engagements: [{engagement_id, blocker}] if it is blocked, else []
+            - overdue_engagements: [{engagement_id, days_overdue}] when the claimed
+              row's days_overdue is above 0 (copy that number exactly), else []
+        variables: [status_lines, blocked_engagements, overdue_engagements]
 
     enforce_yields: true
 
     yields:
       engagements_swept: "number"        # summed across copies = engagements claimed
-      status_lines: "list"               # concatenated across copies
-      blocked_engagements: "list"
-      overdue_engagements: "list"
+      status_lines: {type: array, items: {type: object, fields: {engagement_id: string, stage: string, one_line: string}}}               # concatenated across copies
+      blocked_engagements: {type: array, items: {type: object, fields: {engagement_id: string, blocker: string}}}
+      overdue_engagements: {type: array, items: {type: object, fields: {engagement_id: string, days_overdue: number}}}   # copied from the claimed row
 
-    inputs:
-      trigger: "string"
 
     can_call:
       # Anything blocked / overdue → the lead sees the combined sweep.
@@ -1255,50 +1326,53 @@ agents:
     name: "associate_human"
     agent_type: "human"
     description: "Associate / IC — handles the editing + personalisation on routine deliverables"
-    human_interface: "webhook"
-    communication_type: "dual"           # dual belongs on the human/webhook boundary
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"           # 2.4.528: answers go on by can_call; back to the asker via from_agent
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approved_for_lead, escalate, hold, needs_more_research. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 14400         # 4 hours
-    # DEFAULT-DENY on silence: an unanswered edit becomes held_for_review and is
-    # recorded to the WORM sink — the deliverable never advances unattended.
+    # Nothing advances on silence. If nobody answers within 4 h, the fallback
+    # below (verdict: hold, plus from_agent) goes through the routes exactly
+    # like a reply — into the WORM audit.
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
-      max_retries: 1
-      retry_delay: 2
+      verdict: hold
 
     yields:
+      verdict: "string"           # answer | approved_for_lead | escalate | hold | needs_more_research
       human_message: "string"            # approved_for_lead | needs_more_research | escalate | held_for_review
       notes: "string"
 
-    inputs:
-      deliverable_id: "string"
-      sections: "list"
 
     human_prompt_template: |
       Draft for your editing pass. The deliverable goes to the
       engagement lead next — make sure tone + specifics fit this
-      client. If you need more research, kick back to research_agent
-      with a specific ask.
+      client. When done, reply with exactly one word:
+        approved_for_lead    — your edited draft goes to the engagement lead
+        needs_more_research  — back to research (put the ask in your notes)
+        escalate             — the coordinator routes it to the partner
+      Any other reply is recorded and the draft does not move.
 
     can_call:
       # Kick back for more research — human→chain (research_agent), a bounded
       # back-edge. NOT a human→human wire.
       - agent: "research_agent"
-        condition: "calling_agent_response.human_message == 'needs_more_research'"
+        condition: "calling_agent_response.verdict == 'needs_more_research'"
 
       # Edited draft ready, or escalate → hand back to the COORDINATOR (chain),
       # which relays to the lead / partner. No human→human edge.
       - agent: "engagement_coordinator_agent"
-        condition: "calling_agent_response.human_message == 'approved_for_lead' or calling_agent_response.human_message == 'escalate'"
+        condition: "calling_agent_response.verdict == 'approved_for_lead' or calling_agent_response.verdict == 'escalate'"
 
-      # Default-deny terminus.
+      # Anything else (incl. the held_for_review fallback) → recorded; the
+      # draft does not move.
       - agent: "delivery_audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'needs_more_research' and calling_agent_response.verdict != 'approved_for_lead' and calling_agent_response.verdict != 'escalate' and calling_agent_response.verdict != 'answer'"
+      - agent: qa_agent
+        condition: "calling_agent_response.from_agent == 'qa_agent' and calling_agent_response.verdict == 'answer'"
 
   # ────────────────────────────────────────────────────────────
   # senior_consultant_human — Tier-2
@@ -1307,34 +1381,45 @@ agents:
     name: "senior_consultant_human"
     agent_type: "human"
     description: "Senior consultant — strategic accounts, recommendation deliverables"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approved_for_lead, escalate, escalate_to_lead, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 21600         # 6 hours
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
 
     yields:
+      verdict: "string"           # answer | approved_for_lead | escalate | escalate_to_lead | hold
       human_message: "string"            # approved_for_lead | escalate_to_lead | escalate | held_for_review
       notes: "string"
 
-    inputs:
-      deliverable_id: "string"
+
+    # Nothing advances on silence (after 6 h the seat's hold fallback goes
+    # through its routes like a reply, into the audit log).
+    human_prompt_template: |
+      Recommendation / strategic-account draft for your editing pass. When
+      done, reply with exactly one word:
+        approved_for_lead  — your edited draft goes to the engagement lead
+        escalate_to_lead   — the lead needs to decide something first
+        escalate           — the coordinator routes it to the partner
+      Any other reply is recorded and the draft does not move.
 
     can_call:
       # Edited draft or escalation → the coordinator relays to the lead.
-      # human(dual)→coordinator(chain): no human→human wire.
+      # human→coordinator: no human→human wire.
       - agent: "engagement_coordinator_agent"
-        condition: "calling_agent_response.human_message == 'approved_for_lead' or calling_agent_response.human_message == 'escalate_to_lead' or calling_agent_response.human_message == 'escalate'"
+        condition: "calling_agent_response.verdict == 'approved_for_lead' or calling_agent_response.verdict == 'escalate_to_lead' or calling_agent_response.verdict == 'escalate'"
 
-      # Default-deny terminus.
+      # Anything else (incl. the held_for_review fallback) → recorded.
       - agent: "delivery_audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'approved_for_lead' and calling_agent_response.verdict != 'escalate_to_lead' and calling_agent_response.verdict != 'escalate' and calling_agent_response.verdict != 'answer'"
+      - agent: qa_agent
+        condition: "calling_agent_response.from_agent == 'qa_agent' and calling_agent_response.verdict == 'answer'"
 
   # ────────────────────────────────────────────────────────────
   # sme_human — domain SME
@@ -1343,35 +1428,49 @@ agents:
     name: "sme_human"
     agent_type: "human"
     description: "Domain SME — depth-of-expertise on the practice area"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approved_for_lead, escalate_to_lead, escalate_to_partner, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 28800         # 8 hours
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
 
     yields:
+      verdict: "string"           # answer | approved_for_lead | escalate_to_lead | escalate_to_partner | hold
       human_message: "string"            # approved_for_lead | escalate_to_lead | escalate_to_partner | held_for_review
       notes: "string"
 
-    inputs:
-      deliverable_id: "string"
-      practice_area: "string"
+
+    # Nothing advances on silence (after 8 h the seat's hold fallback goes
+    # through its routes like a reply, into the audit log).
+    human_prompt_template: |
+      A draft needs your subject-matter review (low confidence, a regulated /
+      tax practice area, or a knowledge-base entry). Reply with exactly one word:
+        approved_for_lead    — it goes to the engagement lead
+        escalate_to_lead     — the lead needs to decide something first
+        escalate_to_partner  — the coordinator routes it to the partner
+      Any other reply is recorded and the draft does not move.
 
     can_call:
       # Reviewed / escalated → the coordinator relays to lead or partner.
-      # human(dual)→coordinator(chain): no human→human wire.
+      # human→coordinator: no human→human wire.
       - agent: "engagement_coordinator_agent"
-        condition: "calling_agent_response.human_message == 'approved_for_lead' or calling_agent_response.human_message == 'escalate_to_lead' or calling_agent_response.human_message == 'escalate_to_partner'"
+        condition: "calling_agent_response.verdict == 'approved_for_lead' or calling_agent_response.verdict == 'escalate_to_lead' or calling_agent_response.verdict == 'escalate_to_partner'"
 
-      # Default-deny terminus.
+      # Anything else (incl. the held_for_review fallback) → recorded.
       - agent: "delivery_audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'approved_for_lead' and calling_agent_response.verdict != 'escalate_to_lead' and calling_agent_response.verdict != 'escalate_to_partner' and calling_agent_response.verdict != 'answer'"
+      - agent: consultant_agent
+        condition: "calling_agent_response.from_agent == 'consultant_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: qa_agent
+        condition: "calling_agent_response.from_agent == 'qa_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: doc_extraction_agent
+        condition: "calling_agent_response.from_agent == 'doc_extraction_agent' and calling_agent_response.verdict == 'answer'"
 
   # ────────────────────────────────────────────────────────────
   # engagement_lead_human — PM + relationship owner (ALWAYS in loop)
@@ -1380,31 +1479,34 @@ agents:
     name: "engagement_lead_human"
     agent_type: "human"
     description: "Engagement lead / PM — owns the relationship; ALWAYS reviews before client sees output"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approved_for_client, escalate, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 21600         # 6 hours
-    # DEFAULT-DENY: an unanswered final review holds the deliverable for manual
-    # review and records it — silence never ships a deliverable to a client.
+    # Silence never ships a deliverable to a client. If nobody answers within
+    # 6 h, the fallback below (verdict: hold, plus from_agent) goes through
+    # the routes exactly like a reply — into the audit log.
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
 
     yields:
+      verdict: "string"           # answer | approved_for_client | escalate | hold
       human_message: "string"            # approved_for_client | needs_rework | hold_for_review | escalate | held_for_review
       notes: "string"
 
-    inputs:
-      deliverable_id: "string"
-      sections: "list"
 
     human_prompt_template: |
       Final review BEFORE the client sees this. Take your time —
-      reputation matters more than throughput.
+      reputation matters more than throughput. Reply with exactly one word:
+        approved_for_client  — the deliverable is compiled for the client
+        needs_rework         — recorded; nothing is compiled
+        escalate             — the coordinator routes it to the partner
+      Any other reply is recorded and nothing is compiled.
 
     can_call:
       # ── APPROVE → the deliverable_assembler (FINISHER) COMPILES the real
@@ -1413,16 +1515,32 @@ agents:
       #    and DELETES any partial on a block — a stale/forged approve can
       #    never ship a defect. chain target, not human.
       - agent: "deliverable_assembler_agent"
-        condition: "calling_agent_response.human_message == 'approved_for_client'"
+        condition: "calling_agent_response.verdict == 'approved_for_client'"
 
       # Escalate → the coordinator routes to the partner (no human→human wire).
       - agent: "engagement_coordinator_agent"
-        condition: "calling_agent_response.human_message == 'escalate'"
+        condition: "calling_agent_response.verdict == 'escalate'"
 
       # Not-approved verdicts (rework / hold / default-deny) terminate straight
       # to the WORM audit — nothing is compiled.
       - agent: "delivery_audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'needs_rework' or calling_agent_response.human_message == 'hold_for_review' or calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'approved_for_client' and calling_agent_response.verdict != 'escalate' and calling_agent_response.verdict != 'answer'"
+      - agent: engagement_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'engagement_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: brief_intake_agent
+        condition: "calling_agent_response.from_agent == 'brief_intake_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: qa_agent
+        condition: "calling_agent_response.from_agent == 'qa_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: citation_agent
+        condition: "calling_agent_response.from_agent == 'citation_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: status_sweep_orchestrator_agent
+        condition: "calling_agent_response.from_agent == 'status_sweep_orchestrator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: engagement_status_drafter_agent
+        condition: "calling_agent_response.from_agent == 'engagement_status_drafter_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: engagement_controller_agent
+        condition: "calling_agent_response.from_agent == 'engagement_controller_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: performance_review_agent
+        condition: "calling_agent_response.from_agent == 'performance_review_agent' and calling_agent_response.verdict == 'answer'"
 
   # ────────────────────────────────────────────────────────────
   # partner_human — escalation tier
@@ -1431,26 +1549,26 @@ agents:
     name: "partner_human"
     agent_type: "human"
     description: "Partner — exec sponsor, escalation tier"
-    human_interface: "webhook"
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 43200         # 12 hours
-    # DEFAULT-DENY: an unreachable partner holds the engagement and records it.
+    # Nothing advances on silence. If nobody answers within 12 h, the
+    # fallback below (verdict: hold) goes through the routes exactly like a
+    # reply — normally into the audit log.
     fallback_on_timeout: true
     fallback_response:
       human_decision: "held"
       human_message: "held_for_review"
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
 
     yields:
+      verdict: "string"           # answer | hold
       human_message: "string"            # directive_issued | halt_for_review | held_for_review
       directive: "string"
 
-    inputs:
-      engagement_id: "string"
-      escalation_reason: "string"
 
     can_call:
       # The partner is the escalation terminus — every directive (and every
@@ -1458,6 +1576,12 @@ agents:
       # human reply shape.
       - agent: "delivery_audit_logger_agent"
         condition: "calling_agent_response.human_message != ''"
+      - agent: engagement_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'engagement_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: qa_agent
+        condition: "calling_agent_response.from_agent == 'qa_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: performance_review_agent
+        condition: "calling_agent_response.from_agent == 'performance_review_agent' and calling_agent_response.verdict == 'answer'"
 
   # ────────────────────────────────────────────────────────────
   # deliverable_assembler_agent — the real artifact-producing executor
@@ -1495,16 +1619,11 @@ agents:
       block_reasons: "list"            # why the compile was refused (fail-closed)
       engagement_id: "string"
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"          # @pre_compose recovers the approved deliverable from the session stash + store
 
     can_call:
       # Terminal — every compile (or block) lands in the WORM audit.
       - agent: "delivery_audit_logger_agent"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # delivery_audit_logger_agent — hash-chained WORM
@@ -1514,7 +1633,7 @@ agents:
     agent_type: "external"
     description: "Hash-chained WORM audit of every QA outcome, edit, approval, escalation"
     framework: "custom"
-    communication_type: "execute"
+    communication_type: "chain"
 
     connector_config:
       sink_type: "local_file"
@@ -1526,9 +1645,6 @@ agents:
       hash_chain_prev: "string"
       hash_chain_current: "string"
 
-    inputs:
-      session_id: "string"
-      payload: "object"
 
     can_call: []
 
@@ -1543,7 +1659,7 @@ agents:
     description: "Drafts the weekly Friday client status report from session activity + open threads"
     model: "claude-sonnet-4-6"
     temperature: 0.2
-    max_completion_tokens: 2000
+    max_tokens: 2000
     communication_type: "chain"
     # LIVE wake — Friday 14:00 in the FIRM's timezone (NOT UTC; without
     # `timezone` "0 14 * * 5" fires at 14:00 UTC, not local).
@@ -1560,17 +1676,15 @@ agents:
       {"client_facing_summary": "", "this_week_accomplishments": [], "blockers_for_client": [], "next_week_plan": [], "open_questions": [], "confidence_in_timeline": 0, "tone_used": ""}
       Draft the weekly client status report. Return JSON with these keys:
         - client_facing_summary: what we did this week, in client voice
-          (3-4 short paragraphs, no jargon, lead with outcomes)
         - this_week_accomplishments: ordered list of {item, evidence_link}
         - blockers_for_client: items where we need the client to act
-          (each with the specific ask + deadline)
         - next_week_plan: ordered list of what we're doing next week
         - open_questions: list of {question, owner, deadline}
         - confidence_in_timeline: 0..1
         - tone_used: warm | direct | technical (match the engagement)
 
-      Lead with outcomes, not activities. The client cares about progress
-      toward their goal, not how many calls we had.
+      Before each job, load its playbook section: `client_summary`,
+      `asks_and_plan`.
 
       Hard rules (formerly enforced in code — now YOUR contract):
         - "tone_used" must be exactly one of: warm | direct |
@@ -1579,6 +1693,22 @@ agents:
         - Empty-week floor: if there are no accomplishments AND no
           summary content this week, set "confidence_in_timeline" to
           at most 0.3 — the lead must review carefully.
+
+    playbook:
+      - intent: client_summary
+        description: "How to write the client-facing summary of the week."
+        responsibility: |
+          1. 3-4 short paragraphs, no jargon, lead with outcomes.
+          2. Lead with outcomes, not activities. The client cares about
+             progress toward their goal, not how many calls we had.
+        variables: [client_facing_summary, this_week_accomplishments, tone_used]
+      - intent: asks_and_plan
+        description: "How to write the client asks, next-week plan and open questions."
+        responsibility: |
+          1. blockers_for_client: each with the specific ask + deadline.
+          2. next_week_plan: ordered list of what we're doing next week.
+          3. open_questions: each with its owner and deadline.
+        variables: [blockers_for_client, next_week_plan, open_questions, confidence_in_timeline]
 
     enforce_yields: true
     enforce_yields_retry: 1
@@ -1590,15 +1720,13 @@ agents:
 
     yields:
       client_facing_summary: "string"
-      this_week_accomplishments: "list"
-      blockers_for_client: "list"
-      next_week_plan: "list"
-      open_questions: "list"
+      this_week_accomplishments: {type: array, items: object}
+      blockers_for_client: {type: array, items: string}
+      next_week_plan: {type: array, items: string}
+      open_questions: {type: array, items: object}
       confidence_in_timeline: "number"
       tone_used: "string"
 
-    inputs:
-      engagement_id: "string"
 
     can_call:
       # Engagement lead reviews + sends — never auto-sent to client
@@ -1624,9 +1752,15 @@ agents:
       # carry {engagement_id, consultant_id, activity, hours, billable,
       # date, rate_cents}; report payloads carry {engagement_id}.
       # The workflow returns the aggregate fields declared in yields.
-      # Env fallback: N8N_WEBHOOK_URL.
-      webhook_url: "${PSA_TIMESHEET_WEBHOOK_URL:}"
-      auth_token: "${PSA_TIMESHEET_AUTH_TOKEN:}"
+      # Day 0 the record does not exist yet. Its address +
+      # token live only in the vault: create the vault connection
+      # 'psa_timesheet_n8n' on Infrastructure → Integrations → n8n (or an
+      # "Add custom" record, service type Tools — base URL = the workflow's
+      # webhook URL, token = its auth token), until it exists the SDK
+      # switches this agent off with a notice (it is never called without
+      # an address); it switches on, with no restart, once the record
+      # exists.
+      connection: psa_timesheet_n8n
       timeout: 60
     # wake_up: "0 8 * * 1"             # weekly hours pull — enable after wiring your PSA/timesheet connector
 
@@ -1642,15 +1776,6 @@ agents:
       budget_utilisation: "number"        # billable hours / SOW budget (PSA knows the budget)
       over_budget: "boolean"
 
-    inputs:
-      engagement_id: "string"
-      mode: "string"                      # ingest | report — your n8n workflow branches on it
-      consultant_id: "string"
-      activity: "string"
-      hours: "number"
-      billable: "boolean"
-      date: "string"
-      rate_cents: "number"
 
     can_call:
       # Hand the numbers to the controller for the SOW-drift judgment —
@@ -1658,8 +1783,6 @@ agents:
       - agent: "engagement_controller_agent"
         condition: "calling_agent_response.engagement_id != ''"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # engagement_controller_agent — SOW-drift judgment (pure YAML)
@@ -1687,14 +1810,14 @@ agents:
       the firm's PSA/timesheet system (via timesheet_connector_agent)
       — your job is the JUDGMENT on top of them.
 
-      Compare the engagement's SOW against the supplied hours and
-      recent client correspondence:
+      Shapes:
         - scope_drift_items: list of objects {activity, hours, why_not_in_sow}
         - change_order_candidates: list of objects {request, source,
             estimated_hours, estimated_value_cents}
         - scope_briefing: 3 sentence narrative for the engagement lead.
-          Lead with the bigger problem (budget vs unquoted requests).
-          Cite specifics. Recommend the next conversation with the client.
+
+      Before each job, load its playbook section: `scope_drift`,
+      `lead_briefing`.
 
       Hard rules (formerly enforced in code — now YOUR contract):
         - Identity passthrough — echo VERBATIM from the timesheet
@@ -1703,9 +1826,7 @@ agents:
           "utilisation_pct", "entries_count", "budget_utilisation",
           "over_budget". NEVER recompute or invent these — the PSA is
           the system of record. Use 0 / false when a field is absent.
-        - "time_briefing": one sentence summarising the hours position
-          from those numbers (billable vs non-billable, utilisation,
-          amount billed).
+        - "time_briefing": one sentence summarising the hours position.
         - "severity_score" (0..1) = min(0.5, max(0, budget_utilisation
           - 0.85)) + min(0.3, 0.1 × count of scope_drift_items)
           + min(0.2, 0.1 × count of change_order_candidates),
@@ -1723,6 +1844,28 @@ agents:
         - "scope_briefing" must never be empty — if there is nothing
           to flag, say so explicitly ("On budget. No drift items. No
           action this cycle.").
+
+    playbook:
+      - intent: scope_drift
+        description: "How to find scope drift and change-order candidates against the SOW."
+        responsibility: |
+          1. Compare the engagement's SOW against the supplied hours and
+             recent client correspondence.
+          2. Work done outside the SOW becomes a scope_drift_items entry
+             {activity, hours, why_not_in_sow}.
+          3. A client request not quoted in the SOW becomes a
+             change_order_candidates entry {request, source,
+             estimated_hours, estimated_value_cents}.
+        variables: [engagement_id, scope_drift_items, change_order_candidates]
+      - intent: lead_briefing
+        description: "How to write the time and scope briefings for the engagement lead."
+        responsibility: |
+          1. time_briefing: summarise the hours position from the PSA
+             numbers (billable vs non-billable, utilisation, amount billed).
+          2. scope_briefing: lead with the bigger problem (budget vs
+             unquoted requests). Cite specifics. Recommend the next
+             conversation with the client.
+        variables: [time_briefing, scope_briefing]
 
     enforce_yields: true
     enforce_yields_retry: 2
@@ -1744,16 +1887,13 @@ agents:
       time_briefing: "string"
       budget_utilisation: "number"        # echoed from the PSA connector
       over_budget: "boolean"              # echoed from the PSA connector
-      scope_drift_items: "list"
-      change_order_candidates: "list"
-      severity_score: "number"           # RE-COMPUTED by control_floor (@chain)
+      scope_drift_items: {type: array, items: object}
+      change_order_candidates: {type: array, items: object}
+      severity_score: {type: number, judgement: true}           # RE-COMPUTED by control_floor (@chain)
       requires_lead_action: "boolean"     # FORCED true by control_floor on any tripped control
       scope_briefing: "string"
-      control_trips: "list"               # control_floor (@chain) — named controls that fired
+      control_trips: {type: array, items: string}               # control_floor (@chain) — named controls that fired
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"
 
     can_call:
       # Lead action required → engagement_lead reviews
@@ -1764,8 +1904,6 @@ agents:
       - agent: "delivery_audit_logger_agent"
         condition: "calling_agent_response.requires_lead_action == false"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # performance_review_agent — billable consultant reviews
@@ -1777,7 +1915,7 @@ agents:
     description: "Q/annual review for consultants — client csat + repeat engagement + outcomes weighted over utilisation"
     model: "claude-sonnet-4-6"
     temperature: 0.2
-    max_completion_tokens: 2000
+    max_tokens: 2000
     communication_type: "chain"
 
     prompt: |
@@ -1786,13 +1924,12 @@ agents:
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
 
       {"review_id": "", "consultant_id": "", "period": "", "client_csat_avg": 0, "repeat_engagement_pct": 0, "outcomes_delivered_count": 0, "utilisation_pct": 0, "composite_score": 0, "rating": "", "client_quotes": [], "requires_calibration": false, "requires_partner_review": false, "requires_pip": false, "requires_managed_exit": false, "generated_at_utc": "", "engagement_id": "", "escalation_reason": ""}
-      Draft the consultant's review based on engagement feedback,
-      repeat client patterns, business outcomes delivered, and
-      utilisation. Be specific — cite engagements + outcomes by
-      anonymised reference (engagement_id, not client name).
+      You draft the consultant's review. Cite engagements by anonymised
+      reference (engagement_id, not client name). NEVER reference
+      protected attributes.
 
-      Lead with client-facing impact. Internal-only metrics matter
-      less. NEVER reference protected attributes.
+      Before each job, load its playbook section: `gather_evidence`,
+      `write_review`.
 
       Hard rules (the rating_floor @chain RE-COMPUTES the scoring and
       DERIVES every consequence flag in Python — you cannot nudge a
@@ -1824,6 +1961,21 @@ agents:
       The firm's HR system of record stores the signed review — this
       agent only DRAFTS it.
 
+    playbook:
+      - intent: gather_evidence
+        description: "How to collect the evidence a consultant review rests on."
+        responsibility: |
+          1. Base the review on engagement feedback, repeat client
+             patterns, business outcomes delivered, and utilisation.
+          2. Be specific — cite engagements + outcomes.
+        variables: [consultant_id, period, client_csat_avg, repeat_engagement_pct, outcomes_delivered_count, utilisation_pct]
+      - intent: write_review
+        description: "How to weight and write the review narrative."
+        responsibility: |
+          1. Lead with client-facing impact. Internal-only metrics matter
+             less.
+        variables: [composite_score, rating, client_quotes]
+
     enforce_yields: true
 
     knowledge:
@@ -1839,9 +1991,9 @@ agents:
       repeat_engagement_pct: "number"
       outcomes_delivered_count: "number"
       utilisation_pct: "number"
-      composite_score: "number"
+      composite_score: {type: number, judgement: true}
       rating: "string"
-      client_quotes: "list"
+      client_quotes: {type: array, items: string}
       requires_calibration: "boolean"
       requires_partner_review: "boolean"
       requires_pip: "boolean"
@@ -1850,10 +2002,6 @@ agents:
       engagement_id: "string"          # Identity passthrough — partner sees WHICH engagement
       escalation_reason: "string"      # Identity passthrough — partner sees WHY escalated
 
-    inputs:
-      upstream_yields: "object"
-      consultant_id: "string"
-      period: "string"
 
     can_call:
       - agent: "partner_human"
@@ -1865,8 +2013,6 @@ agents:
       - agent: "engagement_lead_human"
         condition: "calling_agent_response.requires_calibration == false and calling_agent_response.requires_partner_review == false"
 
-    auto_store_response: true
-    auto_store_yields: true
 
   # ────────────────────────────────────────────────────────────
   # doc_extraction_agent — engagement-close knowledge mining
@@ -1886,19 +2032,16 @@ agents:
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
 
       {"engagement_id": "", "entries": [], "kb_entries_count": 0, "high_reusability_count": 0, "skipped_client_specific": 0, "requires_knowledge_lead_review": false, "captured_at_utc": ""}
-      Read the engagement's deliverables. Return "entries": a list of
-      {title, content, tags, source_doc, reusability}.
+      You mine the engagement's deliverables for reusable IP. Return
+      "entries": a list of {title, content, tags, source_doc, reusability}.
 
       Tags from the controlled vocabulary:
         methodology, framework, model, template, checklist, playbook,
         case_study, research_finding, data_pattern,
         analysis_technique, client_specific.
 
-      Mark `client_specific` for anything that's bespoke to the client's
-      context — those skip the firm-wide KB.
-
-      Each extract should stand alone — a future consultant must be
-      able to use it without reading the whole engagement.
+      Before each job, load its playbook section: `extract_ip`,
+      `tag_entries`.
 
       Hard rules (formerly enforced in code — now YOUR contract):
         - Drop extracts with an empty title or empty content.
@@ -1921,6 +2064,22 @@ agents:
       Your firm's KB / RAG ingestion pipeline persists the entries —
       this agent only extracts and structures them.
 
+    playbook:
+      - intent: extract_ip
+        description: "How to pull stand-alone reusable extracts from the deliverables."
+        responsibility: |
+          1. Read the engagement's deliverables in full.
+          2. Each extract should stand alone — a future consultant must be
+             able to use it without reading the whole engagement.
+        variables: [engagement_id, entries]
+      - intent: tag_entries
+        description: "How to tag each extract and spot client-specific content."
+        responsibility: |
+          1. Tag each extract from the controlled vocabulary only.
+          2. Mark `client_specific` for anything that's bespoke to the
+             client's context — those skip the firm-wide KB.
+        variables: [skipped_client_specific, high_reusability_count]
+
     enforce_yields: true
 
     knowledge:
@@ -1930,21 +2089,15 @@ agents:
 
     yields:
       engagement_id: "string"
-      entries: "list"
+      entries: {type: array, items: object}
       kb_entries_count: "number"
       high_reusability_count: "number"
       skipped_client_specific: "number"
       requires_knowledge_lead_review: "boolean"
       captured_at_utc: "string"
 
-    inputs:
-      upstream_yields: "object"
-      engagement_id: "string"
-      client: "string"
 
     can_call:
       - agent: "sme_human"
         condition: "calling_agent_response.requires_knowledge_lead_review == true"
 
-    auto_store_response: true
-    auto_store_yields: true
